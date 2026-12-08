@@ -25,7 +25,7 @@ st.markdown(
         font-family: 'JetBrains Mono', monospace !important;
     }
     .block-container {
-        padding-top: 1.5rem;
+        padding-top: 3.75rem;
         padding-bottom: 2.5rem;
         max-width: 1280px;
     }
