@@ -610,12 +610,21 @@ def _physics_loss(df, PA_df, XALL_df, pred, pvalid, user_specs, conservative=Tru
         if t not in pred:
             continue
         cfg = TARGETS[t]
-        thz = float(_safe_tr([thr], cfg["kind"])[0])
         sc = 0.10 if cfg["kind"] == "log" else 5.0
-        b = (pred[t]["lo"] if op == ">=" else pred[t]["hi"]) if conservative else pred[t]["pt"]
-        b = np.where(np.isfinite(b), b, -1e3 if op == ">=" else 1e3)
-        mg = (b - thz) / sc if op == ">=" else (thz - b) / sc
-        pen += float(spec_weight) * np.maximum(0.0, -mg)
+        if op == "==":
+            tgt_v, lo_v, hi_v = thr
+            tgt_z = float(_safe_tr([tgt_v], cfg["kind"])[0])
+            lo_z = float(_safe_tr([max(lo_v, 1e-12) if cfg["kind"] == "log" else lo_v], cfg["kind"])[0])
+            hi_z = float(_safe_tr([max(hi_v, 1e-12) if cfg["kind"] == "log" else hi_v], cfg["kind"])[0])
+            pt = np.where(np.isfinite(pred[t]["pt"]), pred[t]["pt"], -1e3)
+            out_band = np.maximum(0.0, (lo_z - pt) / sc) + np.maximum(0.0, (pt - hi_z) / sc)
+            pen += float(spec_weight) * out_band + 2.5 * np.abs(pt - tgt_z) / sc
+        else:
+            thz = float(_safe_tr([thr], cfg["kind"])[0])
+            b = (pred[t]["lo"] if op == ">=" else pred[t]["hi"]) if conservative else pred[t]["pt"]
+            b = np.where(np.isfinite(b), b, -1e3 if op == ">=" else 1e3)
+            mg = (b - thz) / sc if op == ">=" else (thz - b) / sc
+            pen += float(spec_weight) * np.maximum(0.0, -mg)
 
     pw_log = np.nan_to_num(pred["POWER_W"]["pt"], nan=0.0)
     area_um2 = sum(df[f"{g}_W_um"].to_numpy(float) * df[f"{g}_L_um"].to_numpy(float) for g in GROUPS)
@@ -626,18 +635,36 @@ def _physics_loss(df, PA_df, XALL_df, pred, pvalid, user_specs, conservative=Tru
 
 ALL_SPEC_LABELS = ["DC Gain", "UGF", "Phase Margin", "CMRR", "PSRR+", "Slew Rate", "Max Power"]
 
-def optimize_sizing(gain_min, ugf_min_mhz, pm_min, cmrr_min, psrr_min, sr_min_vus, power_max_mw, cl_pf, mode, active_specs):
+def optimize_sizing(
+    gain_min, ugf_min_mhz, pm_min, cmrr_min, psrr_min, sr_min_vus, power_max_mw, cl_pf, mode, active_specs,
+    gain_mode="Min", gain_tol=2.0,
+    ugf_mode="Min", ugf_tol_pct=10.0,
+    pm_mode="Min", pm_tol=3.0,
+    sr_mode="Min", sr_tol_pct=15.0,
+):
     active_set = set(active_specs or ALL_SPEC_LABELS)
+
+    def _mk_spec(lbl, key, val, sp_mode, tol, is_pct=False):
+        if sp_mode == "Exact":
+            if is_pct:
+                lo_b = val * (1.0 - float(tol) / 100.0)
+                hi_b = val * (1.0 + float(tol) / 100.0)
+            else:
+                lo_b = val - float(tol)
+                hi_b = val + float(tol)
+            return (lbl, key, "==", (val, lo_b, hi_b), float(tol), is_pct)
+        return (lbl, key, ">=", val, 0.0, False)
+
     all_specs = [
-        ("DC Gain", "AC_GAIN_10Hz_dB", ">=", float(gain_min)),
-        ("UGF", "AC_UGF_Hz", ">=", float(ugf_min_mhz) * 1e6),
-        ("Phase Margin", "AC_PM_deg", ">=", float(pm_min)),
-        ("CMRR", "CMRR_dB", ">=", float(cmrr_min)),
-        ("PSRR+", "PSRR_PLUS_dB", ">=", float(psrr_min)),
-        ("Slew Rate", "SLEW_RATE_V_per_s", ">=", float(sr_min_vus) * 1e6),
-        ("Max Power", "POWER_W", "<=", float(power_max_mw) * 1e-3),
+        _mk_spec("DC Gain", "AC_GAIN_10Hz_dB", float(gain_min), gain_mode, gain_tol, False),
+        _mk_spec("UGF", "AC_UGF_Hz", float(ugf_min_mhz) * 1e6, ugf_mode, ugf_tol_pct, True),
+        _mk_spec("Phase Margin", "AC_PM_deg", float(pm_min), pm_mode, pm_tol, False),
+        ("CMRR", "CMRR_dB", ">=", float(cmrr_min), 0.0, False),
+        ("PSRR+", "PSRR_PLUS_dB", ">=", float(psrr_min), 0.0, False),
+        _mk_spec("Slew Rate", "SLEW_RATE_V_per_s", float(sr_min_vus) * 1e6, sr_mode, sr_tol_pct, True),
+        ("Max Power", "POWER_W", "<=", float(power_max_mw) * 1e-3, 0.0, False),
     ]
-    user_specs = [(t, op, thr) for lbl, t, op, thr in all_specs if lbl in active_set]
+    user_specs = [(t, op, thr) for lbl, t, op, thr, _, _ in all_specs if lbl in active_set]
 
     if mode.startswith("Fast"):
         n_starts, max_fev = 2, 75
@@ -732,45 +759,57 @@ def optimize_sizing(gain_min, ugf_min_mhz, pm_min, cmrr_min, psrr_min, sr_min_vu
     disp_sizing = top_df[sizing_cols].round(3).copy()
     disp_sizing.insert(0, "Rank", [f"#{i+1}" for i in range(len(top_df))])
     disp_sizing["Power_mW"] = (top_df["pred_POWER_W"] * 1e3).round(3)
-    disp_sizing["M2_Pvalid"] = top_df["pvalid"].round(4)
-    disp_sizing["Sat_Min_mV"] = top_df["sat_min_mV"].round(1)
+    disp_sizing["Feasibility"] = top_df["pvalid"].round(4)
+    disp_sizing["Sat_Margin_mV"] = top_df["sat_min_mV"].round(1)
+
+    METRIC_LABELS = {
+        "AC_GAIN_10Hz_dB": "DC Gain",
+        "AC_UGF_Hz": "Unity-Gain Frequency (UGF)",
+        "AC_BW_Hz": "-3 dB Bandwidth",
+        "AC_PM_deg": "Phase Margin",
+        "CMRR_dB": "CMRR",
+        "PSRR_PLUS_dB": "PSRR+",
+        "POWER_W": "DC Power",
+        "SLEW_RATE_V_per_s": "Slew Rate",
+    }
 
     spec_rows = []
     passed_cnt = 0
-    for lbl, t, op, thr in all_specs:
+    for lbl, t, op, thr, tol_v, is_pct in all_specs:
         pt_v = float(best[f"pred_{t}"])
         lo_v = float(best[f"lo90_{t}"])
         hi_v = float(best[f"hi90_{t}"])
         if lbl in active_set:
-            ok = (lo_v >= thr) if op == ">=" else (hi_v <= thr)
+            if op == "==":
+                tgt_val, lo_b, hi_b = thr
+                ok = (lo_b <= pt_v <= hi_b)
+                tol_txt = f"±{tol_v:.0f}%" if is_pct else f"±{tol_v:.1f}"
+                tgt_str = f"Exact {_fmt_val(tgt_val, t)} ({tol_txt})"
+            elif op == ">=":
+                ok = (lo_v >= thr)
+                tgt_str = f">= {_fmt_val(thr, t)}"
+            else:
+                ok = (hi_v <= thr)
+                tgt_str = f"<= {_fmt_val(thr, t)}"
             passed_cnt += int(ok)
-            st = "PASS (90% CQR)" if ok else "MARGINAL / CHECK"
-            tgt_str = f"{op} {_fmt_val(thr, t)}"
+            st = "PASS" if ok else "CHECK"
         else:
-            st = "INFO (Ignored)"
-            tgt_str = "— (Ignored)"
+            st = "Ignored"
+            tgt_str = "—"
         spec_rows.append([
-            t,
+            METRIC_LABELS.get(t, t),
             tgt_str,
             _fmt_val(pt_v, t),
             f"[{_fmt_val(lo_v, t)}, {_fmt_val(hi_v, t)}]",
             st,
         ])
 
-    feas_msg = f"**{len(feas)} feasible designs found** (90% Conformal + Physics + M2 Gate)" if len(feas) else "**Closest best-effort sizing found** (no design satisfied 100% of conservative 90% CQR bounds)"
+    feas_msg = f"{len(feas)} feasible sizings found" if len(feas) else "Closest best-effort sizing found"
     summary = (
-        f"### {feas_msg}\n"
-        f"- **Specs Passed (Top #1):** `{passed_cnt}/{len(user_specs)}` | **M2 Validity:** `{best['pvalid']:.4f}` (thr `{M2_THR:.2f}`) | **Min Sat Margin:** `{best['sat_min_mV']:.1f} mV`\n"
-        f"- **Best W/L (µm):** "
-        f"`PM01={best['PM01_W_um']:.2f}/{best['PM01_L_um']:.2f}`, "
-        f"`NM34={best['NM34_W_um']:.2f}/{best['NM34_L_um']:.2f}`, "
-        f"`N5={best['N5_W_um']:.2f}/{best['N5_L_um']:.2f}`, "
-        f"`N7={best['N7_W_um']:.2f}/{best['N7_L_um']:.2f}`, "
-        f"`N6={best['N6_W_um']:.2f}/{best['N6_L_um']:.2f}`, "
-        f"`P8={best['P8_W_um']:.2f}/{best['P8_L_um']:.2f}`\n"
-        f"- **Bias & Compensation:** `Cc={best['Cc_pF']:.3f} pF`, `IBIAS={best['IBIAS_uA']:.2f} µA`, `VDD={best['VDD_V']:.3f} V`, `VCM={best['VCM_V']:.3f} V`"
+        f"**{feas_msg}** · Specs Passed: `{passed_cnt}/{len(user_specs)}` · "
+        f"Feasibility: `{best['pvalid']:.4f}` · Min Saturation Margin: `{best['sat_min_mV']:.1f} mV`"
     )
-    return summary, disp_sizing, pd.DataFrame(spec_rows, columns=["Metric", "Your Target", "Predicted (Top #1)", "90% Conformal Interval", "Status"])
+    return summary, disp_sizing, pd.DataFrame(spec_rows, columns=["Specification", "Target", "Predicted", "90% Confidence Band", "Status"])
 
 
 # ================= 6. FORWARD VERIFICATION (W/L -> SPECS) =================
@@ -785,7 +824,18 @@ def predict_opamp(pm01_w, pm01_l, nm34_w, nm34_l, n5_w, n5_l, n7_w, n7_l, n6_w, 
     p_valid = float(pvalid[0])
     vo = float(PA_df["VOUT_DC"].iloc[0])
     sat_mv = float(PA_df["SAT_MARGIN_MIN"].iloc[0]) * 1e3
-    status = "VALID (Passes M2 + Physics Gate)" if p_valid >= M2_THR else "INVALID (Rejected by Gate)"
+    status = "Operating Point Valid" if p_valid >= M2_THR else "Operating Point Warning"
+
+    METRIC_LABELS = {
+        "AC_GAIN_10Hz_dB": "DC Gain",
+        "AC_UGF_Hz": "Unity-Gain Frequency (UGF)",
+        "AC_BW_Hz": "-3 dB Bandwidth",
+        "AC_PM_deg": "Phase Margin",
+        "CMRR_dB": "CMRR",
+        "PSRR_PLUS_dB": "PSRR+",
+        "POWER_W": "DC Power",
+        "SLEW_RATE_V_per_s": "Slew Rate",
+    }
 
     spec_bounds = {}
     for t, op, thr in SPEC:
@@ -794,7 +844,6 @@ def predict_opamp(pm01_w, pm01_l, nm34_w, nm34_l, n5_w, n5_l, n7_w, n7_l, n6_w, 
     rows_out = []
     for t in M3_TARGETS:
         inv = (lambda z: 10.0 ** z) if TARGETS[t]["kind"] == "log" else (lambda z: z)
-        pe_v = inv(float(pred[t]["pe"][0]))
         pt_v = inv(float(pred[t]["pt"][0]))
         lo_v = inv(float(pred[t]["lo"][0]))
         hi_v = inv(float(pred[t]["hi"][0]))
@@ -804,14 +853,13 @@ def predict_opamp(pm01_w, pm01_l, nm34_w, nm34_l, n5_w, n5_l, n7_w, n7_l, n6_w, 
             ok_s = False
         if "<=" in sb and hi_v > sb["<="]:
             ok_s = False
-        rows_out.append([t, _fmt_val(pe_v, t), _fmt_val(pt_v, t), f"[{_fmt_val(lo_v, t)}, {_fmt_val(hi_v, t)}]", "PASS (90% CQR)" if ok_s else "CHECK"])
+        rows_out.append([METRIC_LABELS.get(t, t), _fmt_val(pt_v, t), f"[{_fmt_val(lo_v, t)}, {_fmt_val(hi_v, t)}]", "PASS" if ok_s else "CHECK"])
 
     summary_md = (
-        f"### {status}\n"
-        f"- **M2 Validity Probability:** `{p_valid:.4f}` (Threshold = `{M2_THR:.2f}`)\n"
-        f"- **DC Output (`VOUT_DC`):** `{vo:.4f} V` | **Min Sat Margin:** `{sat_mv:.1f} mV`"
+        f"**{status}** · Feasibility Score: `{p_valid:.4f}` · "
+        f"DC Output (`VOUT_DC`): `{vo:.4f} V` · Min Saturation Margin: `{sat_mv:.1f} mV`"
     )
-    return summary_md, pd.DataFrame(rows_out, columns=["Metric", "Path A (PE)", "PE + M3_PINN", "90% Conformal Interval", "Spec Check"])
+    return summary_md, pd.DataFrame(rows_out, columns=["Specification", "Predicted Value", "90% Confidence Band", "Status"])
 
 
 
